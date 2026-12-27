@@ -111,7 +111,7 @@ class RedmineActionablesHandler(BaseCORSHandler, ABC):
             tracker = dict()
             tracker['type'] = "redmine"
             tracker['uri'] = url_normalize(redmineurl)
-            rm_user = redmine.user.get('current')
+            rm_user = redmine.user.get('current', include=['groups'])
             tracker['user_local_id'] = rm_user.id
             user_name = list()
             for attr in ['firstname', 'lastname']:
@@ -127,8 +127,6 @@ class RedmineActionablesHandler(BaseCORSHandler, ABC):
 
             # Map of all issues
             issue_all = dict()
-            # Set of user issues
-            issues_actionable = dict()
             # Map of blocked issues
             # Contains a list of blocking issues
             issue_rel_blockedby = dict()
@@ -143,30 +141,29 @@ class RedmineActionablesHandler(BaseCORSHandler, ABC):
             for rm_issue in rm_issues:
                 issue_all[rm_issue.id] = rm_issue
 
-            # assign IDs that are relevant to us
-            # (our user ID and group IDs)
-            assign_ids = list()
-            assign_ids.append(rm_user.id)
+            # Check the response before accessing .groups, which would otherwise
+            # trigger another request when Redmine omits the field for non-admins.
+            rm_groups = {}
+            if rm_user.raw().get('groups'):
+                rm_groups = {group.id: group for group in rm_user.groups}
+            elif not rm_user.raw().get('admin'):
+                # Redmine expands "me" to the user and their groups (issue #1).
+                try:
+                    mine = redmine.issue.filter(status_id='open', assigned_to_id='me')
+                    for issue in mine:
+                        if 'assigned_to' in dir(issue) and issue.assigned_to.id != rm_user.id:
+                            rm_groups[issue.assigned_to.id] = issue.assigned_to
+                except (redmine_exceptions.ForbiddenError, redmine_exceptions.ValidationError):
+                    notes.append("Redmine could not determine group assignments. Group issues may be missing.")
+                else:
+                    notes.append("Only groups assigned to visible open issues are listed.")
 
-            rm_groups = dict()
-            # find our groups
-            if 'groups' in dir(rm_user):
-                for group in rm_user.groups:
-                    assign_ids.append(group.id)
-                    rm_groups[group.id] = group
-
-            # if groups are empty we might not have the rights to retrieve them, cf.
-            # https://github.com/penguineer/RedmineActionablesCollector/issues/1
-            if not rm_groups:
-                notes.append("Redmine groups came back empty. "
-                             "Either there are no groups or you do not have sufficient rights to retrieve groups!")
-
-            # filter IDs of those issues assigned to the current user
-            issues_actionable = set(map(lambda i: i.id,
-                                        filter(
-                                            lambda i: ('assigned_to' in dir(i) and (i.assigned_to.id in assign_ids))
-                                            or ('assigned_to' not in dir(i)),
-                                            issue_all.values())))
+            # Keep unassigned issues as well as assignments to the user or their groups.
+            assign_ids = {rm_user.id, *rm_groups}
+            issues_actionable = {
+                issue.id for issue in issue_all.values()
+                if 'assigned_to' not in dir(issue) or issue.assigned_to.id in assign_ids
+            }
 
             # reiterate issues
             # - mark blocked by other issues
